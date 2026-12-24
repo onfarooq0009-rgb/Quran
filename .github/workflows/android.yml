@@ -1,0 +1,158 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_pdfs:
+        description: "Bundle the Quran PDFs inside the app (true) or let the app download them on first use (false)"
+        default: "true"
+
+permissions:
+  contents: write # needed to attach the AAB to a GitHub Release on tags
+
+env:
+  GRADLE_VERSION: "8.11.1"
+  # "true": the 30 chapter PDFs are downloaded during the build and packed into the app (works offline, large app).
+  # "false": small app; each chapter is downloaded the first time it is opened.
+  BUNDLE_PDFS: ${{ github.event.inputs.bundle_pdfs || 'true' }}
+
+jobs:
+  debug-apk:
+    name: Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Python
+        if: env.BUNDLE_PDFS == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Quran PDFs
+        if: env.BUNDLE_PDFS == 'true'
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/pdf
+          key: quran-pdfs-v1
+
+      - name: Fetch Quran PDFs
+        if: env.BUNDLE_PDFS == 'true'
+        continue-on-error: true # if the site is unreachable the app still builds and downloads pages at runtime
+        run: |
+          pip install pypdf
+          python tools/fetch_pdfs.py
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranBook-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  release-aab:
+    name: Signed release AAB
+    runs-on: ubuntu-latest
+    # Signed bundles are only built on main/master, tags and manual runs (not on pull requests)
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Python
+        if: env.BUNDLE_PDFS == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Quran PDFs
+        if: env.BUNDLE_PDFS == 'true'
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/pdf
+          key: quran-pdfs-v1
+
+      - name: Fetch Quran PDFs
+        if: env.BUNDLE_PDFS == 'true'
+        continue-on-error: true
+        run: |
+          pip install pypdf
+          python tools/fetch_pdfs.py
+
+      - name: Check bundle size
+        if: env.BUNDLE_PDFS == 'true'
+        run: |
+          if [ -d app/src/main/assets/pdf ]; then
+            SIZE=$(du -sm app/src/main/assets/pdf | cut -f1)
+            echo "Bundled PDFs: ${SIZE} MB" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$SIZE" -gt 180 ]; then
+              echo "::warning::The PDFs are ${SIZE} MB. Google Play limits the base module to 200 MB. Re-run with bundle_pdfs=false for a small download-on-demand build."
+            fi
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 is missing. See README > Signing secrets."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed AAB
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:bundleRelease --stacktrace
+
+      - name: Verify AAB is signed
+        run: |
+          AAB=$(ls app/build/outputs/bundle/release/*.aab)
+          jarsigner -verify "$AAB" | head -n 2
+
+      - name: Upload AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranBook-release-aab
+          path: app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+
+      - name: Upload R8 mapping (for crash deobfuscation)
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranBook-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: ignore
+
+      - name: Attach to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/bundle/release/*.aab
